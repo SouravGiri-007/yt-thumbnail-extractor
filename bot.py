@@ -1,6 +1,7 @@
 # bot.py
 import os
 import html
+import json
 import re
 import requests
 import telebot
@@ -52,15 +53,24 @@ YOUTUBE_PATTERNS = [
 
 # Thumbnail quality tiers (highest → lowest) with the real width you get
 THUMBNAIL_TIERS = [
-    ("maxresdefault", "Max Resolution (1920×1080)", 1280),
-    ("sddefault",     "Standard (640×480)",         640),
-    ("hqdefault",     "High Quality (480×360)",     480),
-    ("mqdefault",     "Medium Quality (320×180)",   320),
-    ("default",       "Default (120×90)",           120),
+    ("maxresdefault", "Max Resolution", 1280),
+    ("sddefault",     "Standard (640×480)", 640),
+    ("hqdefault",     "High Quality (480×360)", 480),
+    ("mqdefault",     "Medium Quality (320×180)", 320),
+    ("default",       "Default (120×90)", 120),
 ]
 
 # Cool reactions for when a link is pasted
 REACTIONS = ['👍', '🔥', '😎', '🤩', '👀', '🍿', '✨', '💯', '🚀', '🎯', '💅', '🤌']
+
+# YouTube shows its consent/geo page to plain bots, so ask like a browser
+YT_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Accept-Language": "en-US,en;q=0.9",
+}
 
 
 def extract_video_id(text: str | None) -> str | None:
@@ -105,10 +115,11 @@ def jpeg_size(data: bytes) -> tuple[int, int] | None:
     return None
 
 
-def get_best_thumbnail(video_id: str) -> tuple[bytes | None, str]:
+def get_best_thumbnail(video_id: str) -> tuple[bytes | None, str, tuple[int, int] | None]:
     """
     Try each thumbnail quality tier from best to worst.
-    Returns (image_bytes, quality_name) or (None, error_msg).
+    Returns (image_bytes, quality_label, (width, height)) or
+    (None, error_msg, None).
     """
     for quality, label, min_width in THUMBNAIL_TIERS:
         url = f"https://img.youtube.com/vi/{video_id}/{quality}.jpg"
@@ -124,9 +135,33 @@ def get_best_thumbnail(video_id: str) -> tuple[bytes | None, str]:
         if dims and dims[0] < min_width:
             continue  # placeholder, this quality isn't available
 
-        return response.content, label
+        return response.content, label, dims
 
-    return None, "No thumbnail found for this video."
+    return None, "No thumbnail found for this video.", None
+
+
+def available_thumbnails(video_id: str) -> list[tuple[str, tuple[int, int] | None]]:
+    """
+    Every quality that really exists for this video, with its real size.
+    Only used by /info, so the five extra requests are on demand.
+    """
+    found = []
+    for quality, _label, min_width in THUMBNAIL_TIERS:
+        url = f"https://img.youtube.com/vi/{video_id}/{quality}.jpg"
+        try:
+            response = requests.get(url, timeout=10)
+        except requests.RequestException:
+            continue
+
+        if response.status_code != 200 or len(response.content) <= 1000:
+            continue
+
+        dims = jpeg_size(response.content)
+        if dims and dims[0] < min_width:
+            continue
+
+        found.append((quality, dims))
+    return found
 
 
 def get_video_info(video_id: str) -> dict:
@@ -141,6 +176,162 @@ def get_video_info(video_id: str) -> dict:
     return {}
 
 
+def player_response(page: str) -> dict:
+    """
+    Pull ytInitialPlayerResponse out of a watch page as JSON.
+
+    No API key and no scraping library: json.raw_decode reads exactly one
+    object, so nested braces/quotes in titles and descriptions are fine.
+    """
+    marker = "ytInitialPlayerResponse"
+    index = page.find(marker)
+    if index == -1:
+        return {}
+
+    start = page.find("{", index)
+    if start == -1:
+        return {}
+
+    try:
+        data, _end = json.JSONDecoder().raw_decode(page[start:])
+    except ValueError:
+        return {}
+
+    return data if isinstance(data, dict) else {}
+
+
+def get_video_metadata(video_id: str) -> dict:
+    """
+    Title, channel, description, tags, views, duration and publish date.
+
+    Read from the watch page because oEmbed has no description or tags.
+    oEmbed is the fallback: it survives markup changes, just with less data.
+    """
+    metadata: dict = {}
+
+    try:
+        response = requests.get(
+            f"https://www.youtube.com/watch?v={video_id}",
+            headers=YT_HEADERS,
+            timeout=10,
+        )
+        if response.status_code == 200:
+            player = player_response(response.text)
+            details = player.get("videoDetails") or {}
+            microformat = (player.get("microformat") or {}).get("playerMicroformatRenderer") or {}
+
+            metadata["title"] = details.get("title")
+            metadata["channel"] = details.get("author")
+            metadata["description"] = details.get("shortDescription")
+            metadata["tags"] = details.get("keywords") or []
+            metadata["views"] = details.get("viewCount")
+            metadata["seconds"] = details.get("lengthSeconds")
+            metadata["published"] = microformat.get("publishDate") or microformat.get("uploadDate")
+    except (requests.RequestException, ValueError):
+        pass
+
+    if not metadata.get("title"):
+        info = get_video_info(video_id)
+        if info.get("title"):
+            metadata["title"] = info.get("title")
+            metadata["channel"] = metadata.get("channel") or info.get("author_name")
+
+    return {key: value for key, value in metadata.items() if value}
+
+
+def format_duration(seconds) -> str | None:
+    """253 -> 4:13, 3725 -> 1:02:05."""
+    try:
+        total = int(seconds)
+    except (TypeError, ValueError):
+        return None
+    if total <= 0:
+        return None
+
+    hours, rest = divmod(total, 3600)
+    minutes, secs = divmod(rest, 60)
+    if hours:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes}:{secs:02d}"
+
+
+def format_count(value) -> str | None:
+    """1234567 -> 1,234,567."""
+    try:
+        return f"{int(value):,}"
+    except (TypeError, ValueError):
+        return None
+
+
+def shorten(text, limit: int) -> str:
+    """Collapse whitespace and cut long descriptions so the card stays tidy."""
+    collapsed = " ".join(str(text).split())
+    if len(collapsed) <= limit:
+        return collapsed
+    return collapsed[: limit - 1].rstrip() + "…"
+
+
+def trim_escaped(text: str, limit: int) -> str:
+    """Shorten already-escaped HTML without leaving half an entity (&am…)."""
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    cut = re.sub(r"&[a-zA-Z#0-9]*$", "", cut)
+    return cut.rstrip() + "…"
+
+
+def build_info_card(
+    video_id: str,
+    metadata: dict,
+    qualities: list[tuple[str, tuple[int, int] | None]],
+) -> str:
+    """The /info card: title, channel, description, tags and real sizes."""
+    title = trim_escaped(html.escape(shorten(metadata.get("title") or "Unknown title", 200)), 200)
+    channel = trim_escaped(html.escape(shorten(metadata.get("channel") or "Unknown channel", 100)), 100)
+
+    lines = [
+        f"ℹ️ <b>{title}</b>",
+        f"📺 <i>{channel}</i>",
+    ]
+
+    facts = []
+    duration = format_duration(metadata.get("seconds"))
+    if duration:
+        facts.append(f"⏱️ {duration}")
+    views = format_count(metadata.get("views"))
+    if views:
+        facts.append(f"👁️ {views} views")
+    published = str(metadata.get("published") or "")[:10]
+    if published:
+        facts.append(f"📅 {html.escape(published)}")
+    if facts:
+        lines.append("  ·  ".join(facts))
+
+    if qualities:
+        sizes = [
+            f"{dims[0]}×{dims[1]}" if dims else str(quality)
+            for quality, dims in qualities
+        ]
+        lines.append("🖼️ <b>Available</b>: " + trim_escaped(html.escape(", ".join(sizes)), 250))
+    else:
+        lines.append("🖼️ <b>Available</b>: no thumbnail found")
+
+    description = shorten(metadata.get("description") or "", 900)
+    if description:
+        lines.append(
+            "📝 <b>Description</b>\n"
+            + trim_escaped(html.escape(description), 900)
+        )
+
+    tags = metadata.get("tags") or []
+    if tags:
+        joined = shorten(", ".join(str(tag) for tag in tags), 250)
+        lines.append("🏷️ <b>Tags</b>: " + trim_escaped(html.escape(joined), 250))
+
+    lines.append(f'🔗 <a href="https://youtu.be/{video_id}">Watch on YouTube</a>')
+    return "\n\n".join(lines)
+
+
 # ─── Bot Handlers ───────────────────────────────────────────
 
 # ─── Welcome Message ────────────────────────────────────────
@@ -152,12 +343,13 @@ def send_welcome(message):
     WELCOME_IMAGE_URL = "https://i.ibb.co/N6FNHwhV/photo-2026-06-09-14-05-11.jpg" 
     
     welcome_text = (
-        "🎬 **YT Thumbnail Grabber** ⚡\n\n"
+        "🎬 <b>YT Thumbnail Grabber</b> ⚡\n\n"
         "Drop a YouTube link, get the highest quality thumbnail. Simple.\n\n"
-        "▸ Supports `watch`, `shorts`, `live` & `embed` links\n"
-        "▸ Always grabs 1080p first 🖼️\n\n"
-        "🛠️ Made by [Shane](https://github.com/SouravGiri-007)\n\n"
-        "_Send a link to try it out 👇_"
+        "▸ Supports <code>watch</code>, <code>shorts</code>, <code>live</code> & <code>embed</code> links\n"
+        "▸ Always grabs 1080p first 🖼️\n"
+        "▸ <code>/info your-link</code> gives title, description & tags 📝\n\n"
+        '🛠️ Made by <a href="https://github.com/SouravGiri-007">Shane</a>\n\n'
+        "<i>Send a link to try it out 👇</i>"
     )
     
     sent = False
@@ -167,7 +359,7 @@ def send_welcome(message):
                 chat_id=message.chat.id,
                 photo=WELCOME_IMAGE_URL,
                 caption=welcome_text,
-                parse_mode="Markdown"
+                parse_mode="HTML"
             )
             sent = True
         except Exception as e:
@@ -175,11 +367,55 @@ def send_welcome(message):
 
     if not sent: # Otherwise, just send text
         try:
-            bot.reply_to(message, welcome_text, parse_mode="Markdown")
+            bot.reply_to(message, welcome_text, parse_mode="HTML")
         except Exception as e:
             print(f"Welcome message error: {e}")
 
     log_bot_reply(bot, message, video_title="Start/Help message")
+
+
+# ─── /info: full metadata, only when the user asks ──────────
+@bot.message_handler(commands=['info'])
+def send_info(message):
+    log_user_message(bot, message)
+
+    video_id = extract_video_id(message.text)
+    if not video_id:
+        bot.reply_to(
+            message,
+            "Usage: <code>/info https://youtu.be/VIDEO_ID</code>",
+            parse_mode="HTML",
+        )
+        return
+
+    status = bot.reply_to(message, "Reading video info... ⏳")
+
+    metadata = get_video_metadata(video_id)
+    qualities = available_thumbnails(video_id)
+    card = build_info_card(video_id, metadata, qualities)
+
+    try:
+        bot.edit_message_text(
+            card,
+            chat_id=status.chat.id,
+            message_id=status.message_id,
+            parse_mode="HTML",
+        )
+        card_sent = card
+    except telebot.apihelper.ApiException:
+        try:
+            bot.send_message(message.chat.id, card, parse_mode="HTML")
+            card_sent = card
+        except telebot.apihelper.ApiException as e:
+            print(f"Sending info card failed: {e}")
+            card_sent = ""
+
+    log_bot_reply(
+        bot,
+        message,
+        video_id=video_id,
+        video_title=card_sent and (metadata.get("title") or "Unknown Title"),
+    )
 
 
 # ─── DIY LIVEGRAM: Send Admin's reply back to User ─────────
@@ -228,7 +464,7 @@ def handle_message(message):
         # Status Messages
         status_msg = bot.reply_to(message, "Fetching thumbnail... ⏳")
 
-        thumbnail_bytes, quality_or_error = get_best_thumbnail(video_id)
+        thumbnail_bytes, quality_or_error, dims = get_best_thumbnail(video_id)
 
         if not thumbnail_bytes:
             bot.edit_message_text("❌ Failed to fetch thumbnail.", chat_id=status_msg.chat.id, message_id=status_msg.message_id)
@@ -241,12 +477,18 @@ def handle_message(message):
         video_title = video_info.get("title", "Unknown Title")
         channel_name = video_info.get("author_name", "Unknown Channel")
 
+        # Real size from the JPEG, so the caption never claims a size the
+        # file doesn't have (maxresdefault is 1280×720 for most videos).
+        size_text = f"{dims[0]}×{dims[1]}" if dims else ""
+
         # HTML + escaping: titles/channels containing _ * [ ` don't break parsing
         caption = (
-            f"🖼️ <b>Thumbnail</b> — <code>{html.escape(quality_or_error)}</code>\n\n"
+            f"🖼️ <b>Thumbnail</b> — <code>{html.escape(quality_or_error)}</code>"
+            + (f" · <code>{size_text}</code>" if size_text else "")
+            + f"\n\n"
             f"🎬 <b>{html.escape(str(video_title))}</b>\n"
             f"📺 <i>{html.escape(str(channel_name))}</i>\n\n"
-            f"🔗 <a href=\"https://youtu.be/{video_id}\">Watch on YouTube</a>"
+            f'🔗 <a href="https://youtu.be/{video_id}">Watch on YouTube</a>'
         )
 
         try:

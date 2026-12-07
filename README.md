@@ -24,6 +24,7 @@ python bot.py
 ## Features
 - 🖼️ Grabs highest quality thumbnail available
 - 🔗 Supports `watch`, `shorts`, `live`, `youtu.be` links
+- 📝 `/info <link>` on demand: title, channel, description, tags, views, duration and every real thumbnail size
 - 📬 Non-link messages get forwarded to admin
 
 ---
