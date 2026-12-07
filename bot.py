@@ -37,6 +37,19 @@ bot = telebot.TeleBot(BOT_TOKEN)
 # Make sure ADMIN_ID is loaded (strip spaces so comparisons don't silently fail)
 ADMIN_ID = (os.getenv("ADMIN_ID") or "").strip()
 
+# Cached once, for the @name shown in inline hints and the welcome text
+_BOT_USERNAME = ""
+
+def bot_username() -> str:
+    """The bot's @name, fetched at most once. Empty string if the call fails."""
+    global _BOT_USERNAME
+    if not _BOT_USERNAME:
+        try:
+            _BOT_USERNAME = bot.get_me().username or ""
+        except Exception:
+            return ""
+    return _BOT_USERNAME
+
 # ─── YouTube URL Patterns ───────────────────────────────────
 YOUTUBE_PATTERNS = [
     # Standard watch URL
@@ -58,6 +71,16 @@ THUMBNAIL_TIERS = [
     ("hqdefault",     "High Quality (480×360)", 480),
     ("mqdefault",     "Medium Quality (320×180)", 320),
     ("default",       "Default (120×90)", 120),
+]
+
+# Minimum real width per tier, used to spot YouTube's 120×90 placeholder
+TIER_MIN_WIDTH = {quality: min_width for quality, _label, min_width in THUMBNAIL_TIERS}
+
+# What inline mode offers. URLs only: Telegram fetches the image itself.
+INLINE_TIERS = [
+    ("maxresdefault", "1080p"),
+    ("sddefault", "640p"),
+    ("hqdefault", "480p"),
 ]
 
 # Cool reactions for when a link is pasted
@@ -87,7 +110,7 @@ def extract_video_id(text: str | None) -> str | None:
 def jpeg_size(data: bytes) -> tuple[int, int] | None:
     """
     Read (width, height) straight from JPEG bytes, no extra dependency.
-    Used to detect YouTube's 120×90 grey placeholder returned in place of
+    Used to detect YouTube's 120×90 placeholder returned in place of
     qualities that don't exist for a video.
     """
     if len(data) < 4 or data[0:2] != b"\xff\xd8":
@@ -332,6 +355,66 @@ def build_info_card(
     return "\n\n".join(lines)
 
 
+# ─── Inline mode helpers ────────────────────────────────────
+
+def inline_thumbnail_results(video_id: str) -> list:
+    """
+    One InlineQueryResultPhoto per quality that really exists.
+
+    Inline results carry URLs instead of bytes (Telegram downloads the image),
+    but each tier is still probed with jpeg_size() so a missing 1080p is never
+    offered as a grey 120×90 placeholder. A private/removed video also returns
+    nothing, which the caller turns into a hint.
+    """
+    results = []
+    for quality, label in INLINE_TIERS:
+        url = f"https://img.youtube.com/vi/{video_id}/{quality}.jpg"
+        try:
+            response = requests.get(url, timeout=5)
+        except requests.RequestException:
+            continue
+
+        if response.status_code != 200 or len(response.content) <= 1000:
+            continue
+
+        dims = jpeg_size(response.content)
+        if dims and dims[0] < TIER_MIN_WIDTH[quality]:
+            continue  # placeholder, this quality isn't available
+
+        extra = {}
+        if dims:
+            extra["photo_width"], extra["photo_height"] = dims
+
+        results.append(
+            telebot.types.InlineQueryResultPhoto(
+                id=f"{video_id}-{quality}",
+                photo_url=url,
+                thumbnail_url=f"https://img.youtube.com/vi/{video_id}/mqdefault.jpg",
+                title=label,
+                description=f"https://youtu.be/{video_id}",
+                caption=f"{label} — https://youtu.be/{video_id}",
+                **extra,
+            )
+        )
+
+    return results
+
+
+def inline_hint(title: str, description: str) -> telebot.types.InlineQueryResultArticle:
+    """A single tappable result so the inline strip is never empty."""
+    username = bot_username()
+    hint_text = "🎬 Send a YouTube link to the thumbnail bot and pick a size."
+    if username:
+        hint_text = f"🎬 Send a YouTube link to @{username} and pick a size."
+
+    return telebot.types.InlineQueryResultArticle(
+        id="hint",
+        title=title,
+        description=description,
+        input_message_content=telebot.types.InputTextMessageContent(message_text=hint_text),
+    )
+
+
 # ─── Bot Handlers ───────────────────────────────────────────
 
 # ─── Welcome Message ────────────────────────────────────────
@@ -341,13 +424,19 @@ def send_welcome(message):
     
     # 👇 Direct image URL (must end in .jpg/.png, not an imgbb page link)
     WELCOME_IMAGE_URL = "https://i.ibb.co/N6FNHwhV/photo-2026-06-09-14-05-11.jpg" 
+
+    username = bot_username()
+    inline_line = (
+        f"▸ In any chat, type <code>@{username}</code> + a link 🔎\n" if username else ""
+    )
     
     welcome_text = (
         "🎬 <b>YT Thumbnail Grabber</b> ⚡\n\n"
         "Drop a YouTube link, get the highest quality thumbnail. Simple.\n\n"
         "▸ Supports <code>watch</code>, <code>shorts</code>, <code>live</code> & <code>embed</code> links\n"
         "▸ Always grabs 1080p first 🖼️\n"
-        "▸ <code>/info your-link</code> gives title, description & tags 📝\n\n"
+        + inline_line
+        + "▸ <code>/info your-link</code> gives title, description & tags 📝\n\n"
         '🛠️ Made by <a href="https://github.com/SouravGiri-007">Shane</a>\n\n'
         "<i>Send a link to try it out 👇</i>"
     )
@@ -416,6 +505,45 @@ def send_info(message):
         video_id=video_id,
         video_title=card_sent and (metadata.get("title") or "Unknown Title"),
     )
+
+
+# ─── Inline mode: @bot <link> in any chat ───────────────────
+# The user sends the thumbnail as their own message; the bot never joins.
+# Requires BotFather: /mybots → Bot Settings → Inline Mode → Turn on.
+@bot.inline_handler(func=lambda query: True)
+def handle_inline(query):
+    video_id = extract_video_id(query.query)
+
+    if video_id:
+        try:
+            results = inline_thumbnail_results(video_id)
+        except Exception as e:
+            print(f"Inline thumbnail lookup failed: {e}")
+            results = []
+
+        if not results:
+            results = [inline_hint(
+                "No thumbnail found",
+                f"YouTube has no usable image for {video_id}",
+            )]
+        cache_time = 300
+    else:
+        results = [inline_hint(
+            "Paste a YouTube link",
+            "watch, shorts, live and youtu.be links all work",
+        )]
+        cache_time = 1
+
+    try:
+        bot.answer_inline_query(
+            query.id,
+            results,
+            cache_time=cache_time,
+            switch_pm_text="Open the bot for title, tags & more",
+            switch_pm_parameter="inline_mode",
+        )
+    except telebot.apihelper.ApiException as e:
+        print(f"answer_inline_query failed: {e}")
 
 
 # ─── DIY LIVEGRAM: Send Admin's reply back to User ─────────

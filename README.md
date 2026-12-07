@@ -25,6 +25,7 @@ python bot.py
 - 🖼️ Grabs highest quality thumbnail available
 - 🔗 Supports `watch`, `shorts`, `live`, `youtu.be` links
 - 📝 `/info <link>` on demand: title, channel, description, tags, views, duration and every real thumbnail size
+- 🔎 Inline mode: type `@your_bot <link>` in any chat and pick 1080p / 640p / 480p. Enable it in @BotFather → `/mybots` → Bot Settings → Inline Mode → Turn on
 - 📬 Non-link messages get forwarded to admin
 
 ---
