@@ -299,11 +299,38 @@ def handle_message(message):
 
 
 # ─── Start the Bot ──────────────────────────────────────────
+def skip_pending_updates():
+    """
+    Mark already-queued updates as read so a restart doesn't replay old
+    messages. Deliberately NOT fatal: pyTelegramBotAPI's own skip_pending=True
+    runs a private __skip_updates() *before* its retry loop, so a 409 from a
+    second instance polling the same token crashes the process instantly.
+    """
+    try:
+        bot.get_updates(offset=-1, timeout=0)
+    except telebot.apihelper.ApiTelegramException as e:
+        # ASCII only: an emoji here raised UnicodeEncodeError on cp1252 consoles,
+        # which would crash the handler that is supposed to prevent crashes.
+        print(f"WARNING: could not drop pending updates ({e}) - continuing.")
+    except requests.RequestException as e:
+        print(f"WARNING: network error while dropping pending updates ({e}) - continuing.")
+
+
 if __name__ == "__main__":
     # 1. Start the fake web server in a separate background thread
     threading.Thread(target=run_web, daemon=True).start()
     
     # 2. Start the Telegram Bot
     print("🤖 YouTube Thumbnail Bot is running...")
-    bot.delete_webhook()   # ← This removes Livegram's webhook
-    bot.infinity_polling(skip_pending=True)
+    try:
+        bot.delete_webhook()   # ← This removes Livegram's webhook
+    except telebot.apihelper.ApiTelegramException as e:
+        print(f"delete_webhook failed ({e}) - continuing.")
+
+    # Drop stale updates ourselves (a 409 here must not kill the process).
+    skip_pending_updates()
+
+    # skip_pending=False is intentional: infinity_polling already retries every
+    # 3s when another instance holds the poll, so a Render/Wispbyte overlap no
+    # longer crash-loops. Stop the other instance to actually take over.
+    bot.infinity_polling(skip_pending=False, timeout=30, long_polling_timeout=25)
