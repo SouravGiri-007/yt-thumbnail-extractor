@@ -33,8 +33,8 @@ if not BOT_TOKEN:
 
 bot = telebot.TeleBot(BOT_TOKEN)
 
-# Make sure ADMIN_ID is loaded 
-ADMIN_ID = os.getenv("ADMIN_ID")
+# Make sure ADMIN_ID is loaded (strip spaces so comparisons don't silently fail)
+ADMIN_ID = (os.getenv("ADMIN_ID") or "").strip()
 
 # ─── YouTube URL Patterns ───────────────────────────────────
 YOUTUBE_PATTERNS = [
@@ -50,24 +50,58 @@ YOUTUBE_PATTERNS = [
     r'(?:https?://)?(?:www\.)?youtube\.com/live/([a-zA-Z0-9_-]{11})',
 ]
 
-# Thumbnail quality tiers (highest → lowest)
+# Thumbnail quality tiers (highest → lowest) with the real width you get
 THUMBNAIL_TIERS = [
-    ("maxresdefault", "Max Resolution (1920×1080)"),
-    ("sddefault",     "Standard (640×480)"),
-    ("hqdefault",     "High Quality (480×360)"),
-    ("mqdefault",     "Medium Quality (320×180)"),
-    ("default",       "Default (120×90)"),
+    ("maxresdefault", "Max Resolution (1920×1080)", 1280),
+    ("sddefault",     "Standard (640×480)",         640),
+    ("hqdefault",     "High Quality (480×360)",     480),
+    ("mqdefault",     "Medium Quality (320×180)",   320),
+    ("default",       "Default (120×90)",           120),
 ]
 
 # Cool reactions for when a link is pasted
 REACTIONS = ['👍', '🔥', '😎', '🤩', '👀', '🍿', '✨', '💯', '🚀', '🎯', '💅', '🤌']
 
-def extract_video_id(text: str) -> str | None:
+
+def extract_video_id(text: str | None) -> str | None:
     """Extract YouTube video ID from a text message."""
+    if not text:  # photos, stickers, voice notes etc. have text=None
+        return None
     for pattern in YOUTUBE_PATTERNS:
         match = re.search(pattern, text)
         if match:
             return match.group(1)
+    return None
+
+
+def jpeg_size(data: bytes) -> tuple[int, int] | None:
+    """
+    Read (width, height) straight from JPEG bytes, no extra dependency.
+    Used to detect YouTube's 120×90 grey placeholder returned in place of
+    qualities that don't exist for a video.
+    """
+    if len(data) < 4 or data[0:2] != b"\xff\xd8":
+        return None
+
+    i, size = 2, len(data)
+    sof_markers = (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
+                   0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF)
+
+    while i + 9 < size:
+        if data[i] != 0xFF:
+            i += 1
+            continue
+        marker = data[i + 1]
+        if marker in sof_markers:
+            height = int.from_bytes(data[i + 5:i + 7], "big")
+            width = int.from_bytes(data[i + 7:i + 9], "big")
+            return (width, height) if width and height else None
+        if i + 4 > size:
+            return None
+        segment_length = int.from_bytes(data[i + 2:i + 4], "big")
+        if segment_length < 2:
+            return None
+        i += 2 + segment_length
     return None
 
 
@@ -76,14 +110,21 @@ def get_best_thumbnail(video_id: str) -> tuple[bytes | None, str]:
     Try each thumbnail quality tier from best to worst.
     Returns (image_bytes, quality_name) or (None, error_msg).
     """
-    for quality, label in THUMBNAIL_TIERS:
+    for quality, label, min_width in THUMBNAIL_TIERS:
         url = f"https://img.youtube.com/vi/{video_id}/{quality}.jpg"
         try:
             response = requests.get(url, timeout=10)
-            if response.status_code == 200 and len(response.content) > 1000:
-                return response.content, label
         except requests.RequestException:
             continue
+
+        if response.status_code != 200 or len(response.content) <= 1000:
+            continue
+
+        dims = jpeg_size(response.content)
+        if dims and dims[0] < min_width:
+            continue  # placeholder, this quality isn't available
+
+        return response.content, label
 
     return None, "No thumbnail found for this video."
 
@@ -95,7 +136,7 @@ def get_video_info(video_id: str) -> dict:
         resp = requests.get(url, timeout=5)
         if resp.status_code == 200:
             return resp.json()
-    except requests.RequestException:
+    except (requests.RequestException, ValueError):
         pass
     return {}
 
@@ -107,8 +148,8 @@ def get_video_info(video_id: str) -> dict:
 def send_welcome(message):
     log_user_message(bot, message)
     
-    # 👇 Put your direct image URL here (leave as "" if you don't want an image)
-    WELCOME_IMAGE_URL = "https://ibb.co/Kj5s3CZ0" 
+    # 👇 Direct image URL (must end in .jpg/.png, not an imgbb page link)
+    WELCOME_IMAGE_URL = "https://i.ibb.co/N6FNHwhV/photo-2026-06-09-14-05-11.jpg" 
     
     welcome_text = (
         "🎬 **YT Thumbnail Grabber** ⚡\n\n"
@@ -119,29 +160,52 @@ def send_welcome(message):
         "_Send a link to try it out 👇_"
     )
     
-    try:
-        if WELCOME_IMAGE_URL: # If you added an image URL, send photo
+    sent = False
+    if WELCOME_IMAGE_URL: # If you added an image URL, send photo
+        try:
             bot.send_photo(
                 chat_id=message.chat.id,
                 photo=WELCOME_IMAGE_URL,
                 caption=welcome_text,
                 parse_mode="Markdown"
             )
-        else: # Otherwise, just send text
+            sent = True
+        except Exception as e:
+            print(f"Welcome image error: {e}")
+
+    if not sent: # Otherwise, just send text
+        try:
             bot.reply_to(message, welcome_text, parse_mode="Markdown")
-    except Exception:
-        bot.reply_to(message, welcome_text, parse_mode="Markdown")
-    
-        log_bot_reply(bot, message, video_title="Start/Help message")
+        except Exception as e:
+            print(f"Welcome message error: {e}")
+
+    log_bot_reply(bot, message, video_title="Start/Help message")
+
+
+# ─── DIY LIVEGRAM: Send Admin's reply back to User ─────────
+# NOTE: registered before the catch-all private handler, otherwise the
+# catch-all swallows every admin reply and this never runs.
+@bot.message_handler(func=lambda message: bool(ADMIN_ID) and str(message.from_user.id) == ADMIN_ID and message.reply_to_message)
+def handle_admin_reply(message):
+    """When you reply to a forwarded message, it sends it back to the user."""
+    if message.reply_to_message.forward_from:
+        user_id = message.reply_to_message.forward_from.id
+        try:
+            bot.send_message(user_id, message.text or " ")
+        except Exception as e:
+            bot.reply_to(message, f"❌ Failed to send: {e}")
+    else:
+        bot.reply_to(message, "❌ Couldn't find the user. They might have privacy settings blocking this.")
 
 
 # ─── Handle all user messages ───────────────────────────────
 @bot.message_handler(func=lambda message: message.chat.type == "private")
 def handle_message(message):
     video_id = extract_video_id(message.text)
+    is_admin = bool(ADMIN_ID) and str(message.from_user.id) == ADMIN_ID
 
     # If YOU (the admin) send a message that is NOT a YouTube link, just ignore it
-    if str(message.from_user.id) == ADMIN_ID and not video_id:
+    if is_admin and not video_id:
         return
 
     # ──────────────────────────────────────────────────────
@@ -177,19 +241,33 @@ def handle_message(message):
         video_title = video_info.get("title", "Unknown Title")
         channel_name = video_info.get("author_name", "Unknown Channel")
 
+        # HTML + escaping: titles/channels containing _ * [ ` don't break parsing
         caption = (
-            f"🖼️ **Thumbnail** — `{quality_or_error}`\n\n"
-            f"🎬 **{video_title}**\n"
-            f"📺 _{channel_name}_\n\n"
-            f"🔗 [Watch on YouTube](https://youtu.be/{video_id})"
+            f"🖼️ <b>Thumbnail</b> — <code>{html.escape(quality_or_error)}</code>\n\n"
+            f"🎬 <b>{html.escape(str(video_title))}</b>\n"
+            f"📺 <i>{html.escape(str(channel_name))}</i>\n\n"
+            f"🔗 <a href=\"https://youtu.be/{video_id}\">Watch on YouTube</a>"
         )
 
         try:
-            bot.send_photo(chat_id=message.chat.id, photo=thumbnail_bytes, caption=caption, parse_mode="Markdown")
+            bot.send_photo(chat_id=message.chat.id, photo=thumbnail_bytes, caption=caption, parse_mode="HTML")
         except telebot.apihelper.ApiException:
-            bot.send_document(chat_id=message.chat.id, document=thumbnail_bytes, visible_file_name=f"{video_id}_thumbnail.jpg")
+            try:
+                bot.send_document(
+                    chat_id=message.chat.id,
+                    document=thumbnail_bytes,
+                    visible_file_name=f"{video_id}_thumbnail.jpg",
+                    caption=caption,
+                    parse_mode="HTML"
+                )
+            except telebot.apihelper.ApiException as e:
+                print(f"Sending thumbnail failed: {e}")
 
-        bot.delete_message(chat_id=status_msg.chat.id, message_id=status_msg.message_id)
+        try:
+            bot.delete_message(chat_id=status_msg.chat.id, message_id=status_msg.message_id)
+        except telebot.apihelper.ApiException:
+            pass  # already gone / too old to delete
+
         log_bot_reply(bot, message, video_id=video_id, video_title=video_title, thumbnail_bytes=thumbnail_bytes)
         
         return # Stop here, don't run the Livegram code below
@@ -198,13 +276,16 @@ def handle_message(message):
     # 2. IF IT'S NOT A YOUTUBE LINK -> DIY LIVEGRAM (Forward to you)
     # ──────────────────────────────────────────────────────
     log_user_message(bot, message)
-    
+
+    if not ADMIN_ID:
+        return  # nothing to forward to
+
     try:
         # Forward the user's message to you
         bot.forward_message(chat_id=ADMIN_ID, from_chat_id=message.chat.id, message_id=message.message_id)
         
         # Escape name to prevent parsing crashes (e.g., names with _ or .)
-        safe_name = html.escape(message.from_user.first_name)
+        safe_name = html.escape(message.from_user.first_name or "User")
         safe_id = message.from_user.id
         
         # Send yourself a guide on how to reply (using HTML instead of Markdown)
@@ -217,26 +298,12 @@ def handle_message(message):
         print(f"Forwarding error: {e}")
 
 
-# ─── DIY LIVEGRAM: Send Admin's reply back to User ─────────
-@bot.message_handler(func=lambda message: str(message.from_user.id) == ADMIN_ID and message.reply_to_message)
-def handle_admin_reply(message):
-    """When you reply to a forwarded message, it sends it back to the user."""
-    if message.reply_to_message.forward_from:
-        user_id = message.reply_to_message.forward_from.id
-        try:
-            bot.send_message(user_id, message.text)
-        except Exception as e:
-            bot.reply_to(message, f"❌ Failed to send: {e}")
-    else:
-        bot.reply_to(message, "❌ Couldn't find the user. They might have privacy settings blocking this.")
-
-
 # ─── Start the Bot ──────────────────────────────────────────
 if __name__ == "__main__":
     # 1. Start the fake web server in a separate background thread
-    threading.Thread(target=run_web).start()
+    threading.Thread(target=run_web, daemon=True).start()
     
     # 2. Start the Telegram Bot
     print("🤖 YouTube Thumbnail Bot is running...")
     bot.delete_webhook()   # ← This removes Livegram's webhook
-    bot.infinity_polling()
+    bot.infinity_polling(skip_pending=True)
